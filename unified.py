@@ -2,6 +2,7 @@
 import argparse, collections, fcntl, json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 from fractions import Fraction
+from contextlib import contextmanager, ExitStack
 import langcodes, yaml
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -32,6 +33,55 @@ def write_json(path,data):
         if os.path.exists(tmp):os.unlink(tmp)
 def read_json(path,default):
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
+@contextmanager
+def file_lock(path):
+    """Lock a stable sidecar inode, never the atomically replaced JSON itself."""
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with path.open("a+") as handle:
+        fcntl.flock(handle,fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle,fcntl.LOCK_UN)
+
+@contextmanager
+def imdb_locks(root,ids):
+    """All jobs acquire unique IMDb locks in the same order to avoid deadlocks."""
+    with ExitStack() as stack:
+        for imdb in sorted(set(ids)):
+            if not isinstance(imdb,str) or not ID.fullmatch(imdb):
+                raise ValueError("Invalid IMDb lock ID: "+str(imdb))
+            stack.enter_context(file_lock(root/".lapis-locks"/(imdb+".lock")))
+        yield
+
+def existing_series(root,imdb):
+    # Atomic JSON publication makes this optimistic read safe. Recheck under locks.
+    data=read_json(root/imdb/"episode.json",{})
+    series=data.get("series_imdb")
+    if series is not None and (not isinstance(series,str) or not ID.fullmatch(series)):
+        raise ValueError("Invalid existing series IMDb for "+imdb)
+    return series
+
+@contextmanager
+def content_locks(root,imdb,series=None):
+    """Serialize a title and its series, including repairs identified by episode ID."""
+    while True:
+        previous=existing_series(root,imdb)
+        ids={imdb}
+        if series:ids.add(series)
+        if previous:ids.add(previous)
+        with imdb_locks(root,ids):
+            # A concurrent publisher might have assigned the episode while we waited.
+            current=existing_series(root,imdb)
+            if current and current not in ids:
+                continue
+            yield
+            return
+
+def global_lock(root):
+    # Reuse the old stable sidecar, now held only for global catalog transactions.
+    return file_lock(root/".lapis.lock")
+
 def lang(value):
     if not value:raise ValueError("Each input requires explicit -vl, -al or -sl")
     if langcodes.tag_is_valid(value):return langcodes.standardize_tag(value)
@@ -335,17 +385,20 @@ def catalogs(root,a,series):
     else:
         path=metadata;content_id=a.imdb;rating=a.rating.upper()
     globalpath=root/"global.json"
-    g=read_json(globalpath,{"version":2,"contents":[]})
-    if not isinstance(g.get("contents"),list):
-        raise ValueError("Legacy global.json incompatible with v2")
-    g["version"]=2
-    g["contents"]=[e for e in g["contents"] if e.get("imdb")!=content_id]
     registry_entry={"imdb":content_id,"type":a.content_type,
         "rating":rating,"metadata":path.relative_to(root).as_posix()}
     cover=cover_destination(root,a,series)
     if cover.is_file():registry_entry["cover_art"]=cover.relative_to(root).as_posix()
-    g["contents"].append(registry_entry)
-    write_json(globalpath,g)
+    with global_lock(root):
+        # Read only after locking: another IMDb may have committed during encoding.
+        g=read_json(globalpath,{"version":2,"contents":[]})
+        if not isinstance(g.get("contents"),list):
+            raise ValueError("Legacy global.json incompatible with v2")
+        g["version"]=2
+        g["contents"]=[e for e in g["contents"] if e.get("imdb")!=content_id]
+        g["contents"].append(registry_entry)
+        write_json(globalpath,g)
+
 def move_tree(source,dest):
     # Merge individual track directories without deleting sibling tracks.
     for child in source.iterdir():
@@ -381,23 +434,24 @@ def update_cover_only(root,a,series):
         title=episode
         content_id=a.imdb
     globalpath=root/"global.json"
-    registry=read_json(globalpath,{"version":2,"contents":[]})
-    entries=registry.get("contents")
-    if not isinstance(entries,list):
-        raise ValueError("Legacy global.json incompatible with v2")
-    matches=[entry for entry in entries if entry.get("imdb")==content_id]
-    if len(matches)!=1 or matches[0].get("type")!=a.content_type:
-        raise ValueError("Existing global catalog entry missing or inconsistent")
     destination=cover_destination(root,a,series)
     staged=prepare_cover(a.cover_art,destination)
     try:
-        os.replace(staged,destination)
+        with global_lock(root):
+            registry=read_json(globalpath,{"version":2,"contents":[]})
+            entries=registry.get("contents")
+            if not isinstance(entries,list):
+                raise ValueError("Legacy global.json incompatible with v2")
+            matches=[entry for entry in entries if entry.get("imdb")==content_id]
+            if len(matches)!=1 or matches[0].get("type")!=a.content_type:
+                raise ValueError("Existing global catalog entry missing or inconsistent")
+            os.replace(staged,destination)
+            title["cover_art"]=series+"-cover_art.png" if series else "cover_art.png"
+            matches[0]["cover_art"]=destination.relative_to(root).as_posix()
+            write_json(metadata,title)
+            write_json(globalpath,registry)
     finally:
         staged.unlink(missing_ok=True)
-    title["cover_art"]=series+"-cover_art.png" if series else "cover_art.png"
-    matches[0]["cover_art"]=destination.relative_to(root).as_posix()
-    write_json(metadata,title)
-    write_json(globalpath,registry)
 
 def output_root(a):
     return (Path(a.output).resolve() if a.output else
@@ -441,12 +495,11 @@ def check_existing(a):
         wanted={"video","audio","subtitle"}
     root=output_root(a);base=root/a.imdb;hls=base/"hls"
     master=base/"master.mkv";index=hls/"tracks.json"
-    if not master.is_file():
-        raise ValueError("Missing master.mkv: "+str(master))
-    if not index.is_file():
-        raise ValueError("Missing tracks.json: cannot infer the original track IDs/languages")
-    with (root/".lapis.lock").open("a+") as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
+    with content_locks(root,a.imdb):
+        if not master.is_file():
+            raise ValueError("Missing master.mkv: "+str(master))
+        if not index.is_file():
+            raise ValueError("Missing tracks.json: cannot infer the original track IDs/languages")
         data=read_json(index,{})
         if data.get("version")!=2 or not isinstance(data.get("tracks"),list):
             raise ValueError("Unsupported tracks.json format")
@@ -529,8 +582,7 @@ def publish(a):
         print(json.dumps({"root":str(root),"series":series,"inputs":a.tracks},indent=2))
         return
     root.mkdir(parents=True,exist_ok=True)
-    with (root/".lapis.lock").open("a+") as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX)
+    with content_locks(root,a.imdb,series):
         if not a.tracks:
             update_cover_only(root,a,series)
             return
