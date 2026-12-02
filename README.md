@@ -111,3 +111,27 @@ The title metadata includes `cover_art` as a metadata-relative basename;
 the `global.json` registry includes a CDN-root-relative `cover_art` path.
 Subsequent episode uploads without `--cover-art` keep the existing cover.
 Providing new artwork updates the shared title cover.
+
+## Concurrent Lapis jobs
+
+Independent IMDb titles may be processed by separate Lapis processes at the same
+time. Each publishing or repair job takes an exclusive per-ID advisory lock in
+`<output>/.lapis-locks/<imdb>.lock`. Shows and anime take both the episode ID
+and the parent series ID, so episodes of the same series serialize, even for
+`--check` (which discovers its parent from `episode.json`). All IDs share the
+same lock namespace and are acquired in sorted order. `--add`, `--replace` and
+cover-only updates use these locks as well.
+
+The existing `<output>/.lapis.lock` is now only used for short `global.json`
+read-modify-write transactions. The catalog is reread while locked, and JSON
+is published by atomic replacement. Encoding, repairs and PNG conversion do
+not hold the global lock. The cover-only commit also updates its title metadata
+while holding the global lock; ordinary publishing updates title metadata first.
+
+Lock files are persistent, empty sidecars, not indicators of active jobs. Do not
+remove or rename them while Lapis may be running: the OS releases the actual
+`flock` locks when the owning file descriptors close, including after a crash.
+All writers must use the same output directory and a filesystem that supports
+coherent advisory `flock` locking and atomic rename. Stop all older Lapis jobs
+before upgrading; older builds do not honor the per-IMDb locks. Separate runner
+invocations may overlap; `runner.py` still processes each YAML list sequentially.
