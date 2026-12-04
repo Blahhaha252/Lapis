@@ -123,7 +123,7 @@ def get_parser():
     group.add_argument("--replace",action="store_true")
     p.add_argument("--output");p.add_argument("--config",default="config.yml")
     p.add_argument("--dry-run",action="store_true")
-    p.add_argument("--check",action="store_true",help="Repair missing HLS renditions from master.mkv")
+    p.add_argument("--check",action="store_true",help="Repair missing or incompatible HLS renditions and refresh the master manifest")
     p.add_argument("--video",action="store_true",help="With --check: video only")
     p.add_argument("--audio",action="store_true",help="With --check: audio only")
     p.add_argument("--subtitles",action="store_true",help="With --check: subtitles only")
@@ -245,13 +245,21 @@ def audio(t,stage):
     dest=stage/t["prefix"];dest.mkdir(parents=True,exist_ok=True)
     bitrate="384k" if (t.get("channels") or 0)>2 else "256k"
     c=["ffmpeg","-nostdin","-v","error","-y","-i",t["path"],"-map",source_map(t),
-       "-vn","-sn","-dn","-c:a","aac","-b:a",bitrate,
-       "-f","hls","-hls_time","10","-hls_playlist_type","vod",
+       "-vn","-sn","-dn","-c:a","aac","-b:a",bitrate]
+    if t.get("channels")==6:
+        # Standard AAC 5.1 configuration avoids PCE-only side-channel layouts.
+        c+=["-af","aformat=channel_layouts=5.1"]
+    c+=["-f","hls","-hls_time","10","-hls_playlist_type","vod",
        "-hls_segment_type","fmp4","-hls_fmp4_init_filename","init.mp4",
        "-hls_segment_filename",str(dest/"segment-%05d.m4s"),
        str(dest/"playlist.m3u8")]
     command(c)
-    return (dest/"playlist.m3u8").relative_to(stage).as_posix()
+    relative=(dest/"playlist.m3u8").relative_to(stage).as_posix()
+    info=playback_audio_info(stage,relative)
+    if not compatible_audio(info):
+        raise ValueError("Encoded audio has incompatible or unknown layout: "+t["id"])
+    t["channels"]=info["channels"]
+    return relative
 def subtitles(t,stage,video_duration=None):
     dest=stage/"subtitles";dest.mkdir(parents=True,exist_ok=True)
     vtt=dest/(t["id"]+".vtt")
@@ -284,7 +292,7 @@ def remux(master,retained,new,alltracks):
         os.replace(temp,master)
     finally:
         if temp.exists():temp.unlink()
-def manifest(root,tracks):
+def manifest_text(tracks):
     """Publish every audio/video/subtitle stream through one master."""
     videos=[t for t in tracks if t["kind"]=="video"]
     audios=[t for t in tracks if t["kind"]=="audio"]
@@ -323,7 +331,18 @@ def manifest(root,tracks):
             if audios:attrs.append('AUDIO="audio"')
             if subtitles_tracks:attrs.append('SUBTITLES="subtitles"')
             lines+=["#EXT-X-STREAM-INF:"+",".join(attrs),r["playlist"]]
-    (root/"master.m3u8").write_text("\n".join(lines)+"\n")
+    return "\n".join(lines)+"\n"
+
+def manifest(root,tracks):
+    path=root/"master.m3u8"
+    fd,tmp=tempfile.mkstemp(prefix=".lapis-manifest-",dir=root)
+    try:
+        with os.fdopen(fd,"w",encoding="utf-8") as f:
+            f.write(manifest_text(tracks));f.flush();os.fsync(f.fileno())
+        os.chmod(tmp,0o644)
+        os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
 
 def cover_destination(root,a,series):
     """A single title cover, never an episode-specific cover."""
@@ -483,8 +502,17 @@ def playlist_complete(hls, relative):
     except (OSError,UnicodeError):
         return False
 
+def playback_audio_info(hls,relative):
+    # Probe the actual playback stream, including its channel configuration.
+    return next((s for s in probe(hls/relative).get("streams",[]) if s.get("codec_type")=="audio"),{})
+
+def compatible_audio(info):
+    layout=info.get("channel_layout")
+    return bool(info.get("channels") and layout and layout!="unknown" and
+                (info.get("codec_name")!="aac" or info.get("channels")!=6 or layout=="5.1"))
+
 def check_existing(a):
-    """Regenerate only missing HLS files using master.mkv and its track metadata."""
+    """Repair missing or incompatible HLS files and refresh the master manifest."""
     if not ID.fullmatch(a.imdb):
         raise ValueError("Invalid IMDb ID")
     if a.tracks or a.add or a.replace or a.cover_art or a.content_type or a.rating:
@@ -505,6 +533,7 @@ def check_existing(a):
             raise ValueError("Unsupported tracks.json format")
         tracks=data["tracks"];streams=probe(master).get("streams",[])
         repairs=[]
+        metadata_changed=False
         for t in tracks:
             kind=t.get("kind")
             if kind not in wanted:
@@ -530,9 +559,15 @@ def check_existing(a):
                 else:
                     print("VIDEO",t["id"],"OK")
             elif kind=="audio":
-                if not playlist_complete(hls,t.get("playlist")):
-                    repairs.append((t,source,None));print("AUDIO",t["id"],"missing or incomplete")
+                info={}
+                if playlist_complete(hls,t.get("playlist")):
+                    try:info=playback_audio_info(hls,t["playlist"])
+                    except (OSError,ValueError,subprocess.CalledProcessError):pass
+                if not compatible_audio(info):
+                    repairs.append((t,source,None));print("AUDIO",t["id"],"missing, incomplete or incompatible layout")
                 else:
+                    if t.get("channels")!=info["channels"]:
+                        t["channels"]=info["channels"];metadata_changed=True
                     print("AUDIO",t["id"],"OK")
             else:
                 vtt=hls/"subtitles"/(t["id"]+".vtt")
@@ -542,11 +577,15 @@ def check_existing(a):
                     repairs.append((t,source,None));print("SUBTITLE",t["id"],"missing or incomplete")
                 else:
                     print("SUBTITLE",t["id"],"OK")
-        if not repairs:
-            print("No missing HLS outputs for",a.imdb)
-            return
+        manifest_path=hls/"master.m3u8"
+        manifest_changed=not manifest_path.is_file() or manifest_path.read_text(encoding="utf-8")!=manifest_text(tracks)
         if a.dry_run:
-            print("Dry run:",len(repairs),"track(s) need repair. Nothing changed.")
+            print("Dry run:",len(repairs),"track(s) need repair; manifest refresh:",manifest_changed or bool(repairs),"; metadata refresh:",metadata_changed,". Nothing changed.")
+            return
+        if not repairs:
+            if manifest_changed:manifest(hls,tracks)
+            if metadata_changed:write_json(index,data)
+            print("No media repairs needed for",a.imdb,"; manifest refreshed:",manifest_changed)
             return
         stage=Path(tempfile.mkdtemp(prefix=".lapis-check-",dir=base))
         try:
@@ -562,6 +601,7 @@ def check_existing(a):
                 elif t["kind"]=="audio":
                     source_track["channels"]=source.get("channels")
                     t["playlist"]=audio(source_track,stage)
+                    t["channels"]=source_track["channels"]
                 else:
                     source_track["duration"]=source.get("duration") or t.get("duration")
                     duration=max((float(x.get("duration") or 0) for x in tracks
