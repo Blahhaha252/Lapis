@@ -123,6 +123,8 @@ def get_parser():
     group.add_argument("--replace",action="store_true")
     p.add_argument("--output");p.add_argument("--config",default="config.yml")
     p.add_argument("--dry-run",action="store_true")
+    p.add_argument("--delete-track", "--delete", metavar="TRACK_ID", help="Delete one track from HLS and master.mkv")
+    p.add_argument("--replace-track", nargs=2, metavar=("TRACK_ID","FILE"), help="Replace exactly one track, preserving its ID and language")
     p.add_argument("--rename",nargs=2,metavar=("TRACK_ID","LANG"),help="Rename an existing track language without re-encoding (requires mkvpropedit)")
     p.add_argument("--check",action="store_true",help="Repair missing or incompatible HLS renditions and refresh the master manifest")
     p.add_argument("--video",action="store_true",help="With --check: video only")
@@ -736,6 +738,139 @@ def rename_existing(a):
                 print("Warning: old media path retained:",source,error,file=sys.stderr)
         print("Renamed",old_id,"to",new_id,"without re-encoding or remuxing master.mkv")
 
+def edit_track(a):
+    """Delete or replace exactly one track; stage all changes before publication."""
+    if not ID.fullmatch(a.imdb):
+        raise ValueError("Invalid IMDb ID")
+    if any((a.check,a.rename,a.tracks,a.add,a.replace,a.cover_art,a.content_type,
+            a.rating,a.video,a.audio,a.subtitles,a.show_imdb,a.anime_imdb,
+            a.movie_name,a.show_name,a.episode_name,a.season,a.episode,a.year)):
+        raise ValueError("Track editing takes only --imdb, --output/--config and --dry-run")
+    if a.delete_track and a.replace_track:
+        raise ValueError("Choose deletion or replacement, not both")
+    target=a.delete_track or a.replace_track[0]
+    root=output_root(a);base=root/a.imdb;hls=base/"hls"
+    index=hls/"tracks.json";master=base/"master.mkv"
+    with content_locks(root,a.imdb):
+        if not index.is_file() or not master.is_file():
+            raise ValueError("Existing tracks.json and master.mkv required")
+        data=read_json(index,{})
+        if data.get("version")!=2 or not isinstance(data.get("tracks"),list):
+            raise ValueError("Unsupported tracks.json format")
+        tracks=data["tracks"]
+        matches=[t for t in tracks if t["id"]==target]
+        if len(matches)!=1:
+            raise ValueError("Expected one matching track: "+target)
+        old=matches[0];kind=old["kind"]
+        if kind not in ("video","audio","subtitle") or not re.fullmatch(r"[a-z0-9-]+",target):
+            raise ValueError("Invalid track kind or ID")
+        prefix=folder(old["language"])+"/"+kind+"/"+target
+        if old["prefix"]!=prefix:
+            raise ValueError("Unexpected existing track prefix")
+        streams=probe(master).get("streams",[])
+        mapped=set()
+        for t in tracks:
+            i=t.get("download_stream")
+            if not isinstance(i,int) or not 0<=i<len(streams) or i in mapped or streams[i].get("codec_type")!=t["kind"]:
+                raise ValueError("Invalid master stream mapping for "+t["id"])
+            mapped.add(i)
+        if mapped!=set(range(len(streams))):
+            raise ValueError("Unindexed master streams; refusing to discard them")
+        retained=[dict(t) for t in tracks if t is not old]
+        fresh=[]
+        if a.replace_track:
+            path=Path(a.replace_track[1]).resolve()
+            if not path.is_file():raise ValueError("Missing replacement input: "+str(path))
+            info=probe(path);inputs=info.get("streams",[])
+            if len(inputs)!=1 or inputs[0].get("codec_type")!=kind:
+                raise ValueError("Replacement must contain exactly ONE "+kind+" stream")
+            src=inputs[0]
+            t=dict(kind=kind,language=old["language"],id=target,prefix=prefix,path=str(path),
+                   codec=src.get("codec_name",""),width=src.get("width"),height=src.get("height"),
+                   channels=src.get("channels"),sample_rate=src.get("sample_rate"),
+                   fps=src.get("avg_frame_rate") or src.get("r_frame_rate") or "25/1",
+                   duration=src.get("duration") or info.get("format",{}).get("duration"))
+            if kind=="subtitle" and t["codec"] not in SUBS:
+                raise ValueError("Subtitle cannot be converted to WebVTT: "+t["codec"])
+            fresh.append(t)
+        if not any(t["kind"]=="video" for t in retained+fresh):
+            raise ValueError("Cannot delete the last video track; replace it instead")
+        paths=[Path(prefix)] if kind!="subtitle" else [
+            Path("subtitles")/(target+".vtt"),Path("subtitles")/(target+".m3u8")]
+        for rel in paths:
+            p=hls/rel
+            if p.is_symlink() or not p.resolve().is_relative_to(hls.resolve()):
+                raise ValueError("Unsafe HLS track path: "+str(p))
+        print("REPLACE" if fresh else "DELETE",kind,target,"for",a.imdb)
+        if a.dry_run:
+            print("Dry run. Nothing changed.")
+            return
+        stage=Path(tempfile.mkdtemp(prefix=".lapis-edit-",dir=base))
+        media=stage/"media";media.mkdir()
+        backup=stage/"backup";backup.mkdir()
+        moved=[];installed=[];committed=False;keep_stage=False
+        try:
+            if fresh:
+                t=fresh[0]
+                if kind=="video":t["renditions"]=renditions(t,media)
+                elif kind=="audio":t["playlist"]=audio(t,media)
+                else:
+                    duration=max((float(x.get("duration") or 0) for x in retained
+                                  if x["kind"]=="video"),default=1)
+                    t["playlist"]=subtitles(t,media,duration)
+            # Build new download separately; preserve original stream order for replacement.
+            staged_master=stage/"master.mkv"
+            cmd=["ffmpeg","-nostdin","-v","error","-y","-i",str(master)]
+            if fresh:cmd+=["-i",fresh[0]["path"]]
+            by_id={t["id"]:t for t in retained}
+            ordered=[]
+            for previous in tracks:
+                if previous is old:
+                    if not fresh:continue
+                    t=fresh[0];cmd+=["-map","1:0"]
+                else:
+                    t=by_id[previous["id"]];cmd+=["-map","0:"+str(t["download_stream"])]
+                ordered.append(t)
+            cmd+=["-c","copy"]
+            for i,t in enumerate(ordered):
+                t["download_stream"]=i
+                cmd+=["-metadata:s:"+str(i),"language="+t["language"]]
+            command(cmd+[str(staged_master)])
+            verified=probe(staged_master).get("streams",[])
+            if [t.get("codec_type") for t in verified]!=[t["kind"] for t in ordered]:
+                raise ValueError("Staged master stream verification failed")
+            serial=[{k:v for k,v in t.items() if k!="path"} for t in ordered]
+            write_json(stage/"tracks.json",dict(data,tracks=serial))
+            manifest(stage,serial)
+            # Back up old files using same-filesystem renames; roll back on errors.
+            changes=[(master,staged_master),(index,stage/"tracks.json"),
+                     (hls/"master.m3u8",stage/"master.m3u8")]
+            changes=[(hls/rel,media/rel if fresh else None) for rel in paths]+changes
+            for n,(destination,replacement) in enumerate(changes):
+                saved=backup/str(n)
+                if destination.exists():
+                    os.replace(destination,saved);moved.append((destination,saved))
+                if replacement is not None:
+                    destination.parent.mkdir(parents=True,exist_ok=True)
+                    os.replace(replacement,destination);installed.append(destination)
+            committed=True
+        except BaseException:
+            try:
+                for p in reversed(installed):
+                    if p.is_dir():shutil.rmtree(p)
+                    else:p.unlink(missing_ok=True)
+                for destination,saved in reversed(moved):
+                    os.replace(saved,destination)
+            except BaseException as rollback_error:
+                keep_stage=True
+                raise ValueError("Track edit rollback failed; backups retained at "+str(stage)) from rollback_error
+            raise
+        finally:
+            if not keep_stage:shutil.rmtree(stage,ignore_errors=True)
+        if committed:
+            print("Replaced" if fresh else "Deleted",target,
+                  "and remuxed master.mkv without re-encoding retained tracks")
+
 def publish(a):
     series=prepare(a)
     root=output_root(a)
@@ -792,7 +927,8 @@ def publish(a):
 def cli(argv=None):
     try:
         a=get_parser().parse_args(argv)
-        if a.rename:rename_existing(a)
+        if a.delete_track or a.replace_track:edit_track(a)
+        elif a.rename:rename_existing(a)
         elif a.check:check_existing(a)
         else:
             if a.video or a.audio or a.subtitles:
