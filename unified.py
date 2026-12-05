@@ -123,6 +123,7 @@ def get_parser():
     group.add_argument("--replace",action="store_true")
     p.add_argument("--output");p.add_argument("--config",default="config.yml")
     p.add_argument("--dry-run",action="store_true")
+    p.add_argument("--rename",nargs=2,metavar=("TRACK_ID","LANG"),help="Rename an existing track language without re-encoding (requires mkvpropedit)")
     p.add_argument("--check",action="store_true",help="Repair missing or incompatible HLS renditions and refresh the master manifest")
     p.add_argument("--video",action="store_true",help="With --check: video only")
     p.add_argument("--audio",action="store_true",help="With --check: audio only")
@@ -615,6 +616,126 @@ def check_existing(a):
         finally:
             shutil.rmtree(stage,ignore_errors=True)
 
+def rename_existing(a):
+    """Relabel one existing track, retaining its encoded media and stream index."""
+    if not ID.fullmatch(a.imdb):
+        raise ValueError("Invalid IMDb ID")
+    if any((a.check,a.tracks,a.add,a.replace,a.cover_art,a.content_type,a.rating,
+            a.video,a.audio,a.subtitles,a.show_imdb,a.anime_imdb,a.movie_name,
+            a.show_name,a.episode_name,a.season,a.episode,a.year)):
+        raise ValueError("--rename takes TRACK_ID LANG, --imdb, optional --output/--config and --dry-run")
+    old_id,value=a.rename
+    new_language=lang(value)
+    root=output_root(a);base=root/a.imdb;hls=base/"hls"
+    index=hls/"tracks.json";master=base/"master.mkv"
+    with content_locks(root,a.imdb):
+        if not index.is_file() or not master.is_file():
+            raise ValueError("Existing tracks.json and master.mkv required")
+        data=read_json(index,{})
+        if data.get("version")!=2 or not isinstance(data.get("tracks"),list):
+            raise ValueError("Unsupported tracks.json format")
+        tracks=data["tracks"]
+        matches=[t for t in tracks if t["id"]==old_id]
+        if len(matches)!=1:
+            raise ValueError("Expected one matching track: "+old_id)
+        old=matches[0];kind=old["kind"]
+        if kind not in ("video","audio","subtitle"):
+            raise ValueError("Unsupported track kind")
+        if old["language"]==new_language:
+            print("Track already labelled",new_language,":",old_id)
+            return
+        streams=probe(master).get("streams",[])
+        i=old.get("download_stream")
+        if not isinstance(i,int) or not 0<=i<len(streams) or streams[i].get("codec_type")!=kind:
+            raise ValueError("Invalid master stream mapping")
+        # IDs are unique across all kinds, just as in named_tracks().
+        used={t["id"] for t in tracks if t is not old}
+        name=folder(new_language);n=1
+        while name+"-%02d"%n in used:n+=1
+        new_id=name+"-%02d"%n
+        old_prefix=old["prefix"]
+        new_prefix=name+"/"+kind+"/"+new_id
+        if old_prefix!=folder(old["language"])+"/"+kind+"/"+old_id:
+            raise ValueError("Unexpected existing track prefix")
+        if not re.fullmatch(r"[a-z0-9-]+",old_id):
+            raise ValueError("Invalid existing track ID")
+        updated=dict(old,id=new_id,language=new_language,prefix=new_prefix)
+        copies=[]
+        if kind=="subtitle":
+            if old["playlist"]!="subtitles/"+old_id+".m3u8":
+                raise ValueError("Unexpected subtitle playlist path")
+            updated["playlist"]="subtitles/"+new_id+".m3u8"
+            for suffix in (".vtt",".m3u8"):
+                copies.append((hls/"subtitles"/(old_id+suffix),
+                               hls/"subtitles"/(new_id+suffix)))
+        else:
+            def relabel_path(path):
+                if not path.startswith(old_prefix+"/"):
+                    raise ValueError("Unexpected track playlist path: "+path)
+                return new_prefix+path[len(old_prefix):]
+            if kind=="video":
+                updated["renditions"]=[dict(r,playlist=relabel_path(r["playlist"]))
+                                       for r in old["renditions"]]
+            else:
+                updated["playlist"]=relabel_path(old["playlist"])
+            copies.append((hls/old_prefix,hls/new_prefix))
+        for source,destination in copies:
+            if not source.exists() or source.is_symlink() or destination.exists() or destination.is_symlink():
+                raise ValueError("Missing source or occupied destination: "+str(destination))
+            if not source.resolve().is_relative_to(hls.resolve()) or not destination.resolve().is_relative_to(hls.resolve()):
+                raise ValueError("Track path outside HLS")
+        revised=dict(data,tracks=[updated if t is old else t for t in tracks])
+        manifest_text(revised["tracks"])  # Validate before changing anything.
+        print(kind.upper(),old_id,"->",new_id,"("+old["language"]+" -> "+new_language+")")
+        if a.dry_run:
+            print("Dry run. Nothing changed.")
+            return
+        if not shutil.which("mkvpropedit"):
+            raise ValueError("Rename requires mkvpropedit (install mkvtoolnix)")
+        # Keep original paths available until the new index and manifest are published.
+        created=[]
+        changed=False
+        try:
+            for source,destination in copies:
+                destination.parent.mkdir(parents=True,exist_ok=True)
+                created.append(destination)
+                if source.is_dir():
+                    shutil.copytree(source,destination,copy_function=os.link)
+                elif source.suffix==".m3u8":
+                    content=source.read_text(encoding="utf-8")
+                    if old_id+".vtt" not in content.splitlines():
+                        raise ValueError("Unexpected subtitle segment reference")
+                    destination.write_text(content.replace(old_id+".vtt",new_id+".vtt"),encoding="utf-8")
+                else:
+                    os.link(source,destination)
+            # Matroska track selectors are one-based, in file order.
+            changed=True
+            command(["mkvpropedit",master,"--edit","track:"+str(i+1),
+                     "--set","language="+new_language])
+            write_json(index,revised)
+            manifest(hls,revised["tracks"])
+        except Exception:
+            # Restore the old metadata before removing newly published paths.
+            try:
+                if changed:
+                    command(["mkvpropedit",master,"--edit","track:"+str(i+1),
+                             "--set","language="+old["language"]])
+                write_json(index,data)
+                manifest(hls,tracks)
+            except Exception as rollback_error:
+                raise ValueError("Rename rollback failed; both media paths retained: "+str(rollback_error)) from rollback_error
+            for destination in reversed(created):
+                if destination.is_dir():shutil.rmtree(destination)
+                else:destination.unlink(missing_ok=True)
+            raise
+        for source,destination in copies:
+            try:
+                if source.is_dir():shutil.rmtree(source)
+                else:source.unlink()
+            except OSError as error:
+                print("Warning: old media path retained:",source,error,file=sys.stderr)
+        print("Renamed",old_id,"to",new_id,"without re-encoding or remuxing master.mkv")
+
 def publish(a):
     series=prepare(a)
     root=output_root(a)
@@ -671,7 +792,8 @@ def publish(a):
 def cli(argv=None):
     try:
         a=get_parser().parse_args(argv)
-        if a.check:check_existing(a)
+        if a.rename:rename_existing(a)
+        elif a.check:check_existing(a)
         else:
             if a.video or a.audio or a.subtitles:
                 raise ValueError("--video/--audio/--subtitles require --check")
