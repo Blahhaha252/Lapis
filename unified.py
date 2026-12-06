@@ -218,7 +218,7 @@ def renditions(t,stage,only_heights=None):
     except (ZeroDivisionError,ValueError):fps=Fraction(25,1)
     if fps<=0:fps=Fraction(25,1)
     result=[]
-    for h in HEIGHTS:
+    for h in reversed(HEIGHTS):
         if not eligible_rendition(width,height,h):continue
         if only_heights is not None and h not in only_heights:continue
         w,out_h=rendition_dimensions(width,height,h)
@@ -241,7 +241,7 @@ def renditions(t,stage,only_heights=None):
         result.append(dict(height=h,width=w,encoded_height=out_h,
                            playlist=(dest/"playlist.m3u8").relative_to(stage).as_posix()))
     if not result:raise ValueError("Input video is smaller than 144p")
-    return result
+    return sorted(result,key=lambda r:r['height'],reverse=True)
 def audio(t,stage):
     # Playback audio uses AAC in fragmented MP4 to avoid audio-only MPEG-TS
     # playback dropouts. remux() independently preserves original tracks.
@@ -434,6 +434,7 @@ def move_tree(source,dest):
 def update_cover_only(root,a,series):
     """Change only artwork and cover references for an existing title."""
     base=root/a.imdb
+    if (base/".lapis-pending.json").exists():raise ValueError("Run --check to finish progressive publishing first")
     episode_path=base/("episode.json" if series else "movie.json")
     if not episode_path.is_file() or not (base/"hls"/"tracks.json").is_file():
         raise ValueError("Image-only --add requires an existing Lapis title")
@@ -526,14 +527,25 @@ def check_existing(a):
         wanted={"video","audio","subtitle"}
     root=output_root(a);base=root/a.imdb;hls=base/"hls"
     master=base/"master.mkv";index=hls/"tracks.json"
-    with content_locks(root,a.imdb):
+    pending=base/".lapis-pending.json"
+    recovery=read_json(pending,{})
+    with content_locks(root,a.imdb,recovery.get("series")):
+        recovery=read_json(pending,{})
         if not master.is_file():
             raise ValueError("Missing master.mkv: "+str(master))
-        if not index.is_file():
+        if not index.is_file() and not recovery:
             raise ValueError("Missing tracks.json: cannot infer the original track IDs/languages")
-        data=read_json(index,{})
+        data=read_json(index,{"version":2,"master":"master.m3u8","tracks":[]})
         if data.get("version")!=2 or not isinstance(data.get("tracks"),list):
             raise ValueError("Unsupported tracks.json format")
+        if recovery:
+            if wanted!={"video","audio","subtitle"}:
+                raise ValueError("Interrupted progressive publish requires an unfiltered --check")
+            plan=recovery.get("tracks")
+            if not isinstance(plan,list):
+                raise ValueError("Missing progressive recovery plan")
+            current={t["id"]:t for t in data["tracks"]}
+            data["tracks"]=[current.get(t["id"],t) for t in plan]
         tracks=data["tracks"];streams=probe(master).get("streams",[])
         repairs=[]
         metadata_changed=False
@@ -581,13 +593,21 @@ def check_existing(a):
                 else:
                     print("SUBTITLE",t["id"],"OK")
         manifest_path=hls/"master.m3u8"
-        manifest_changed=not manifest_path.is_file() or manifest_path.read_text(encoding="utf-8")!=manifest_text(tracks)
+        manifest_changed=bool(recovery) or not manifest_path.is_file() or manifest_path.read_text(encoding="utf-8")!=manifest_text(tracks)
         if a.dry_run:
             print("Dry run:",len(repairs),"track(s) need repair; manifest refresh:",manifest_changed or bool(repairs),"; metadata refresh:",metadata_changed,". Nothing changed.")
             return
+        def finish_recovery():
+            if recovery:
+                catalogs(root,argparse.Namespace(**recovery["catalog"]),recovery.get("series"))
+                data.pop("processing",None)
+                write_json(index,data)
+                pending.unlink(missing_ok=True)
         if not repairs:
+            hls.mkdir(exist_ok=True)
             if manifest_changed:manifest(hls,tracks)
-            if metadata_changed:write_json(index,data)
+            if recovery:finish_recovery()
+            elif metadata_changed:write_json(index,data)
             print("No media repairs needed for",a.imdb,"; manifest refreshed:",manifest_changed)
             return
         stage=Path(tempfile.mkdtemp(prefix=".lapis-check-",dir=base))
@@ -611,9 +631,11 @@ def check_existing(a):
                                   if x.get("kind")=="video"),default=1)
                     t["playlist"]=subtitles(source_track,stage,duration)
             # Only publish after all requested regeneration succeeds.
+            hls.mkdir(exist_ok=True)
             move_tree(stage,hls)
             manifest(hls,tracks)
-            write_json(index,data)
+            if recovery:finish_recovery()
+            else:write_json(index,data)
             print("Repaired",len(repairs),"track(s) for",a.imdb,"without remuxing master.mkv")
         finally:
             shutil.rmtree(stage,ignore_errors=True)
@@ -633,6 +655,7 @@ def rename_existing(a):
     with content_locks(root,a.imdb):
         if not index.is_file() or not master.is_file():
             raise ValueError("Existing tracks.json and master.mkv required")
+        if (root/a.imdb/".lapis-pending.json").exists():raise ValueError("Run --check to finish progressive publishing first")
         data=read_json(index,{})
         if data.get("version")!=2 or not isinstance(data.get("tracks"),list):
             raise ValueError("Unsupported tracks.json format")
@@ -754,6 +777,7 @@ def edit_track(a):
     with content_locks(root,a.imdb):
         if not index.is_file() or not master.is_file():
             raise ValueError("Existing tracks.json and master.mkv required")
+        if (root/a.imdb/".lapis-pending.json").exists():raise ValueError("Run --check to finish progressive publishing first")
         data=read_json(index,{})
         if data.get("version")!=2 or not isinstance(data.get("tracks"),list):
             raise ValueError("Unsupported tracks.json format")
@@ -871,6 +895,84 @@ def edit_track(a):
             print("Replaced" if fresh else "Deleted",target,
                   "and remuxed master.mkv without re-encoding retained tracks")
 
+def publish_progressive(root,a,series,base,hls,stage,tracks,video_duration,staged_cover):
+    """Publish complete media incrementally, never advertise unfinished renditions."""
+    def english(t):
+        return t["language"].split("-")[0].lower()=="en"
+
+    def prioritize(items):
+        return sorted(items,key=lambda t:not english(t))
+
+    videos=prioritize([t for t in tracks if t["kind"]=="video"])
+    audios=prioritize([t for t in tracks if t["kind"]=="audio"])
+    subs=prioritize([t for t in tracks if t["kind"]=="subtitle"])
+    ordered=videos+audios+subs
+    ready=set()
+    pending=base/".lapis-pending.json"
+
+    def serial(items):
+        return [{k:v for k,v in t.items() if k!="path"} for t in items]
+
+    def encode_track(t):
+        if t["kind"]=="audio":
+            t["playlist"]=audio(t,stage)
+        else:
+            t["playlist"]=subtitles(t,stage,video_duration)
+        if not playlist_complete(stage,t["playlist"]):
+            raise ValueError("Incomplete staged playlist: "+t["id"])
+        ready.add(t["id"])
+
+    def encode_video(t,height):
+        result=renditions(t,stage,{height})
+        if not all(playlist_complete(stage,r["playlist"]) for r in result):
+            raise ValueError("Incomplete staged video: "+t["id"])
+        t.setdefault("renditions",[]).extend(result)
+        t["renditions"].sort(key=lambda r:r["height"],reverse=True)
+        ready.add(t["id"])
+
+    def release(first=False):
+        hls.mkdir(exist_ok=True)
+        move_tree(stage,hls)
+        visible=serial([t for t in ordered if t["id"] in ready])
+        write_json(hls/"tracks.json",{"version":2,"master":"master.m3u8",
+                    "tracks":visible,"processing":True})
+        manifest(hls,visible)
+        if first:catalogs(root,a,series)
+
+    # Prefer English; fall back to the first available audio/video.
+    if audios:encode_track(audios[0])
+    for t in subs:
+        if english(t):encode_track(t)
+    encode_video(videos[0],144)
+    # Keep original stream mappings stable and the download complete.
+    remux(base/"master.mkv",[],a.tracks,tracks)
+    write_json(pending,{"tracks":serial(ordered),
+        "catalog":{k:getattr(a,k) for k in ("imdb","content_type","rating","year",
+            "movie_name","episode_name","show_name","season","episode")},
+        "series":series})
+    if staged_cover:
+        destination=cover_destination(root,a,series)
+        destination.parent.mkdir(parents=True,exist_ok=True)
+        os.replace(staged_cover,destination)
+    release(first=True)
+    print("Published playable 144p release for",a.imdb,flush=True)
+
+    for t in audios[1:]:
+        encode_track(t);release()
+    for t in subs:
+        if t["id"] not in ready:
+            encode_track(t);release()
+    for height in reversed(HEIGHTS):
+        for t in videos:
+            if any(r["height"]==height for r in t.get("renditions",[])):continue
+            if not eligible_rendition(t["width"],t["height"],height):continue
+            encode_video(t,height);release()
+            print("Published",t["id"],str(height)+"p",flush=True)
+    write_json(hls/"tracks.json",{"version":2,"master":"master.m3u8",
+                "tracks":serial(ordered)})
+    pending.unlink(missing_ok=True)
+    print("Completed all tracks and renditions for",a.imdb,flush=True)
+
 def publish(a):
     series=prepare(a)
     root=output_root(a)
@@ -883,6 +985,8 @@ def publish(a):
             update_cover_only(root,a,series)
             return
         base=root/a.imdb;hls=base/"hls"
+        if (base/".lapis-pending.json").exists():
+            raise ValueError("Incomplete progressive publish; run --check before editing")
         old=read_json(hls/"tracks.json",{"tracks":[]})["tracks"]
         if old and not(a.add or a.replace):
             raise ValueError("IMDb exists: choose --add or --replace")
@@ -896,6 +1000,9 @@ def publish(a):
         video_duration=max([float(t.get("duration") or 0) for t in a.tracks if t["kind"]=="video"]+[float(t.get("duration") or 0) for t in old if t["kind"]=="video"]+[1])
         try:
             staged_cover=prepare_cover(a.cover_art,stage/"cover_art.png") if a.cover_art else None
+            if not old:
+                publish_progressive(root,a,series,base,hls,stage,tracks,video_duration,staged_cover)
+                return
             for t in a.tracks:
                 if t["kind"]=="video":t["renditions"]=renditions(t,stage)
                 elif t["kind"]=="audio":t["playlist"]=audio(t,stage)
