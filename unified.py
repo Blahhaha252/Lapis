@@ -35,22 +35,24 @@ def video_color_info(stream):
 def video_filter(t,w,h):
     transfer=t.get("color_transfer")
     if transfer not in HDR_TRANSFERS:
-        return f"scale={w}:{h}",(SDR_COLOR_ARGS.copy() if t.get("_sdr_intermediate") else [])
+        return f"scale={w}:{h}",[]
     # Explicitly establish the decoded HDR color interpretation before linearization.
     primaries=t.get("color_primaries","bt2020")
     matrix=t.get("color_space","bt2020nc")
     range_name="full" if t.get("color_range")=="pc" else "limited"
     filters=[
         f"setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}:range={range_name}",
+        # Resize in the original HDR transfer domain, retaining high bit depth.
+        # This avoids full-resolution floating-point tone mapping for small tiers.
+        f"zscale=w={w}:h={h}:filter=lanczos","format=yuv420p16le",
         "zscale=t=linear:npl=100","format=gbrpf32le","zscale=p=bt709",
         "tonemap=tonemap=hable:desat=2",
-        f"zscale=w={w}:h={h}:t=bt709:m=bt709:r=limited:d=error_diffusion",
+        "zscale=t=bt709:m=bt709:r=limited:d=error_diffusion",
         "format=yuv420p"]
     filters.extend("sidedata=mode=delete:type="+kind for kind in
                    ("MASTERING_DISPLAY_METADATA","CONTENT_LIGHT_LEVEL","DYNAMIC_HDR_PLUS",
                     "DOVI_RPU_BUFFER","DOVI_METADATA"))
-    return ",".join(filters),["-color_primaries","bt709","-color_trc","bt709",
-                              "-colorspace","bt709","-color_range","tv"]
+    return ",".join(filters),SDR_COLOR_ARGS.copy()
 
 def write_json(path,data):
     path.parent.mkdir(parents=True,exist_ok=True)
@@ -243,38 +245,7 @@ def rendition_dimensions(width,height,tier):
     out_height=max(2,int(height*factor)//2*2)
     return out_width,out_height
 
-@contextmanager
-def sdr_source(t,stage):
-    """Create one private, lossless SDR intermediate per HDR source stream."""
-    if t.get("color_transfer") not in HDR_TRANSFERS:
-        yield t
-        return
-    width,height=t["width"],t["height"]
-    # Match the full source dimensions, rounded to even for 4:2:0.
-    w,h=max(2,width//2*2),max(2,height//2*2)
-    # Never put the intermediate inside the publishable staging tree.
-    with tempfile.TemporaryDirectory(prefix=".lapis-sdr-",dir=stage.parent) as work:
-        path=Path(work)/"sdr.mkv"
-        filters,color_args=video_filter(t,w,h)
-        print("Tone mapping HDR to SDR once for",t.get("id",t["path"]),flush=True)
-        command(["ffmpeg","-nostdin","-v","error","-y","-i",t["path"],
-                 "-map",source_map(t),"-an","-sn","-dn","-map_metadata","-1",
-                 "-map_chapters","-1","-vf",filters,"-fps_mode","passthrough",
-                 "-c:v","libx264","-preset","ultrafast","-crf","0",
-                 "-pix_fmt","yuv420p"]+color_args+[str(path)])
-        # Do not mutate the original source or its master stream mapping.
-        prepared=dict(t,path=str(path),source_stream=0,
-                      color_transfer="bt709",color_primaries="bt709",
-                      color_space="bt709",color_range="tv",_sdr_intermediate=True)
-        print("SDR intermediate ready; encoding HLS renditions",flush=True)
-        yield prepared
-
 def renditions(t,stage,only_heights=None):
-    # A repair or non-progressive encode shares the intermediate for all tiers.
-    with sdr_source(t,stage) as prepared:
-        return encode_renditions(prepared,stage,only_heights)
-
-def encode_renditions(t,stage,only_heights=None):
     width,height=t["width"],t["height"]
     if not width or not height:raise ValueError("Video dimensions unknown")
     try:fps=Fraction(t["fps"])
@@ -988,15 +959,7 @@ def edit_track(a):
                   "and remuxed master.mkv without re-encoding retained tracks")
 
 def publish_progressive(root,a,series,base,hls,stage,tracks,video_duration,staged_cover):
-    # Progressive release invokes one tier at a time: keep intermediates alive
-    # until the last release, rather than recreating them on every invocation.
-    with ExitStack() as intermediates:
-        return publish_progressive_cached(root,a,series,base,hls,stage,tracks,
-                                          video_duration,staged_cover,intermediates)
-
-def publish_progressive_cached(root,a,series,base,hls,stage,tracks,video_duration,staged_cover,intermediates):
     """Publish complete media incrementally, never advertise unfinished renditions."""
-    prepared_videos={}
     def english(t):
         return t["language"].split("-")[0].lower()=="en"
 
@@ -1023,9 +986,7 @@ def publish_progressive_cached(root,a,series,base,hls,stage,tracks,video_duratio
         ready.add(t["id"])
 
     def encode_video(t,height):
-        if t["id"] not in prepared_videos:
-            prepared_videos[t["id"]]=intermediates.enter_context(sdr_source(t,stage))
-        result=encode_renditions(prepared_videos[t["id"]],stage,{height})
+        result=renditions(t,stage,{height})
         if not all(playlist_complete(stage,r["playlist"]) for r in result):
             raise ValueError("Incomplete staged video: "+t["id"])
         t.setdefault("renditions",[]).extend(result)
