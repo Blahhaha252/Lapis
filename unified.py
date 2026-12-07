@@ -21,6 +21,35 @@ def probe(path):
     p=subprocess.run(["ffprobe","-v","error","-show_streams","-show_format",
        "-of","json",str(path)],check=True,capture_output=True,text=True)
     return json.loads(p.stdout)
+HDR_TRANSFERS={"smpte2084","arib-std-b67"}
+HDR_SIDE_DATA=("mastering display","content light","hdr10+","dynamic hdr","dovi","dolby vision")
+def hdr_metadata(info):
+    return any(any(marker in str(item.get("side_data_type","")).lower()
+                   for marker in HDR_SIDE_DATA)
+               for item in info.get("side_data_list",[]))
+def video_color_info(stream):
+    return {k:stream[k] for k in ("color_transfer","color_primaries","color_space","color_range")
+            if stream.get(k) not in (None,"unknown","unspecified")}
+def video_filter(t,w,h):
+    transfer=t.get("color_transfer")
+    if transfer not in HDR_TRANSFERS:
+        return f"scale={w}:{h}",[]
+    # Explicitly establish the decoded HDR color interpretation before linearization.
+    primaries=t.get("color_primaries","bt2020")
+    matrix=t.get("color_space","bt2020nc")
+    range_name="full" if t.get("color_range")=="pc" else "limited"
+    filters=[
+        f"setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}:range={range_name}",
+        "zscale=t=linear:npl=100","format=gbrpf32le","zscale=p=bt709",
+        "tonemap=tonemap=hable:desat=2",
+        f"zscale=w={w}:h={h}:t=bt709:m=bt709:r=limited:d=error_diffusion",
+        "format=yuv420p"]
+    filters.extend("sidedata=mode=delete:type="+kind for kind in
+                   ("MASTERING_DISPLAY_METADATA","CONTENT_LIGHT_LEVEL","DYNAMIC_HDR_PLUS",
+                    "DOVI_RPU_BUFFER","DOVI_METADATA"))
+    return ",".join(filters),["-color_primaries","bt709","-color_trc","bt709",
+                              "-colorspace","bt709","-color_range","tv"]
+
 def write_json(path,data):
     path.parent.mkdir(parents=True,exist_ok=True)
     fd,tmp=tempfile.mkstemp(prefix=".lapis-",dir=path.parent)
@@ -171,6 +200,7 @@ def prepare(a):
             raise ValueError(str(path)+" must contain exactly ONE "+t["kind"]+" stream")
         s=streams[0];t["codec"]=s.get("codec_name","")
         t["width"]=s.get("width");t["height"]=s.get("height")
+        if t["kind"]=="video":t.update(video_color_info(s))
         t["channels"]=s.get("channels")
         t["sample_rate"]=s.get("sample_rate")
         t["fps"]=s.get("avg_frame_rate") or s.get("r_frame_rate") or "25/1"
@@ -224,9 +254,10 @@ def renditions(t,stage,only_heights=None):
         w,out_h=rendition_dimensions(width,height,h)
         limited=min(fps,Fraction(25 if h<=240 else 30 if h<=1080 else 60))
         dest=stage/t["prefix"]/(str(h)+"p");dest.mkdir(parents=True,exist_ok=True)
+        filters,color_args=video_filter(t,w,out_h)
         cmd=["ffmpeg","-nostdin","-v","error","-y","-i",t["path"],"-map",source_map(t),
             "-an","-sn","-dn","-c:v","libx264","-preset","medium","-pix_fmt","yuv420p",
-            "-vf",f"scale={w}:{out_h}","-r",str(limited)]
+            "-vf",filters,"-r",str(limited)]+color_args
         if h in CRF:cmd+=["-crf",str(CRF[h])]
         else:
             b,m,buf=RATE[h];cmd+=["-b:v",str(b),"-maxrate",str(m),"-bufsize",str(buf)]
@@ -506,6 +537,28 @@ def playlist_complete(hls, relative):
     except (OSError,UnicodeError):
         return False
 
+def compatible_video(hls,relative):
+    # Inspect actual media, not just tracks.json or the advertised resolution.
+    if not playlist_complete(hls,relative):
+        return False
+    try:
+        info=next((s for s in probe(hls/relative).get("streams",[])
+                   if s.get("codec_type")=="video"),{})
+        if (info.get("codec_name")!="h264" or info.get("pix_fmt")!="yuv420p" or
+                info.get("color_transfer") in HDR_TRANSFERS or hdr_metadata(info)):
+            return False
+        # H.264 HDR SEI can be attached to decoded frames rather than the stream.
+        p=subprocess.run(["ffprobe","-v","error","-select_streams","v:0",
+                          "-read_intervals","%+1","-show_frames",
+                          "-show_entries","frame=side_data_list,color_transfer",
+                          "-of","json",str(hls/relative)],
+                         check=True,capture_output=True,text=True)
+        frames=json.loads(p.stdout).get("frames",[])
+        return bool(frames) and not any(hdr_metadata(f) or
+                    f.get("color_transfer") in HDR_TRANSFERS for f in frames)
+    except (OSError,ValueError,subprocess.CalledProcessError):
+        return False
+
 def playback_audio_info(hls,relative):
     # Probe the actual playback stream, including its channel configuration.
     return next((s for s in probe(hls/relative).get("streams",[]) if s.get("codec_type")=="audio"),{})
@@ -567,10 +620,10 @@ def check_existing(a):
                          q not in existing or
                          (existing[q].get("width"),existing[q].get("encoded_height",q)) !=
                          rendition_dimensions(width,height,q) or
-                         not playlist_complete(hls,existing[q].get("playlist")))]
+                         not compatible_video(hls,existing[q].get("playlist")))]
                 if missing:
                     repairs.append((t,source,missing))
-                    print("VIDEO",t["id"],"missing:",", ".join(str(q)+"p" for q in missing))
+                    print("VIDEO",t["id"],"missing or incompatible (including HDR):",", ".join(str(q)+"p" for q in missing))
                 else:
                     print("VIDEO",t["id"],"OK")
             elif kind=="audio":
@@ -617,7 +670,12 @@ def check_existing(a):
                 if t["kind"]=="video":
                     source_track["width"],source_track["height"]=source["width"],source["height"]
                     source_track["fps"]=source.get("avg_frame_rate") or source.get("r_frame_rate") or "25/1"
+                    for key in ("color_transfer","color_primaries","color_space","color_range"):
+                        source_track.pop(key,None)
+                    source_track.update(video_color_info(source))
                     done=renditions(source_track,stage,set(missing))
+                    if not all(compatible_video(stage,r["playlist"]) for r in done):
+                        raise ValueError("Regenerated video failed SDR compatibility validation: "+t["id"])
                     current={r["height"]:r for r in t.get("renditions",[])}
                     current.update({r["height"]:r for r in done})
                     t["renditions"]=[current[h] for h in HEIGHTS if h in current]
@@ -814,6 +872,7 @@ def edit_track(a):
                    channels=src.get("channels"),sample_rate=src.get("sample_rate"),
                    fps=src.get("avg_frame_rate") or src.get("r_frame_rate") or "25/1",
                    duration=src.get("duration") or info.get("format",{}).get("duration"))
+            if kind=="video":t.update(video_color_info(src))
             if kind=="subtitle" and t["codec"] not in SUBS:
                 raise ValueError("Subtitle cannot be converted to WebVTT: "+t["codec"])
             fresh.append(t)
