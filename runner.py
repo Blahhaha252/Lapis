@@ -7,6 +7,8 @@ YAML file's directory. Job ordering is preserved.
 """
 
 import argparse
+import json
+from tqdm import tqdm
 import shlex
 import subprocess
 import sys
@@ -187,6 +189,7 @@ def main(argv=None):
     parser.add_argument("--lapis-dir", default=None, help="Lapis repository (default: runner's directory)")
     parser.add_argument("--python", default=None, help="Python interpreter for Lapis (default: <lapis-dir>/venv/bin/python if present)")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without executing them")
+    parser.add_argument("--json", action="store_true", help="Relay Lapis JSON Lines progress without terminal bars")
     args = parser.parse_args(argv)
 
     config_path = Path(args.list).expanduser().resolve()
@@ -203,20 +206,75 @@ def main(argv=None):
     # Fail validation before starting expensive encodes, including in dry-run mode.
     prepared = [(str(name), build_command(job, str(name), config_path.parent, lapis_dir, python_exe))
                 for name, job in jobs]
-    for name, cmd in prepared:
-        print(f"[{name}] {shlex.join(cmd)}", flush=True)
-        if args.dry_run:
-            continue
-        result = subprocess.run(cmd, cwd=lapis_dir, check=False)
-        if result.returncode:
-            print(f"[{name}] Lapis failed with exit code {result.returncode}", file=sys.stderr)
-            return result.returncode
-    return 0
+    def emit(event, **fields):
+        print(json.dumps({"event":event, **fields}, ensure_ascii=False), flush=True)
+    jobs_bar = None if args.json or args.dry_run else tqdm(total=len(prepared), desc="Jobs", unit="job", position=0)
+    try:
+        for name, cmd in prepared:
+            if args.json:
+                emit("job_start", job=name, command=cmd, dry_run=args.dry_run)
+            elif args.dry_run:
+                print(f"[{name}] {shlex.join(cmd)}", flush=True)
+            else:
+                tqdm.write(f"[{name}] Starting Lapis")
+            if args.dry_run:
+                continue
+            bar = None
+            with subprocess.Popen(cmd+["--json"], cwd=lapis_dir, stdout=subprocess.PIPE,
+                                  text=True, bufsize=1) as process:
+                try:
+                    for line in process.stdout:
+                        try:
+                            data = json.loads(line)
+                            if not isinstance(data, dict):
+                                raise ValueError("Expected JSON object")
+                        except ValueError:
+                            data = {"event":"message","message":line.rstrip()}
+                        if args.json:
+                            emit(data.pop("event","message"), **{**data,"job":name})
+                        elif data.get("event")=="progress":
+                            if bar is None:
+                                bar = tqdm(total=data.get("total"), desc=data["label"],
+                                           unit="seg", position=1, dynamic_ncols=True, leave=False)
+                            n = data["completed"]
+                            total = data.get("total")
+                            bar.total = max(total,n+1) if total is not None and not data["done"] else total
+                            bar.n = n
+                            bar.refresh()
+                            if data["done"]:
+                                bar.close()
+                                bar = None
+                                tqdm.write(f'{data["label"]}: {n} segments (100%)')
+                        elif data.get("event")=="message":
+                            tqdm.write(data["message"])
+                    code = process.wait()
+                except BaseException:
+                    process.terminate()
+                    process.wait()
+                    raise
+                finally:
+                    if bar is not None:
+                        bar.close()
+            if args.json:
+                emit("job_result", job=name, returncode=code)
+            if code:
+                print(f"[{name}] Lapis failed with exit code {code}", file=sys.stderr)
+                return code
+            if jobs_bar is not None:
+                jobs_bar.update(1)
+        if args.json:
+            emit("runner_result", returncode=0)
+        return 0
+    finally:
+        if jobs_bar is not None:
+            jobs_bar.close()
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
     except (ValueError, FileNotFoundError, yaml.YAMLError) as error:
+        if "--json" in sys.argv[1:]:
+            print(json.dumps({"event":"error","message":str(error)}), flush=True)
         print(f"runner error: {error}", file=sys.stderr)
         sys.exit(1)

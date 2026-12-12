@@ -15,8 +15,7 @@ RATINGS={"TV-Y":0,"G":1,"TV-Y7":2,"TV-Y7-FV":3,"TV-G":4,"PG":5,
 SUBS={"subrip","ass","ssa","webvtt","mov_text","text"}
 LOSSLESS={"flac","alac","wavpack","tta","ape","truehd","mlp"}
 ID=re.compile(r"tt[0-9]+$")
-def command(cmd):
-    subprocess.run([str(c) for c in cmd],check=True)
+from lapis_progress import run as command, encoding, reference, json_output, event
 def probe(path):
     p=subprocess.run(["ffprobe","-v","error","-show_streams","-show_format",
        "-of","json",str(path)],check=True,capture_output=True,text=True)
@@ -156,6 +155,7 @@ def get_parser():
     group.add_argument("--replace",action="store_true")
     p.add_argument("--output");p.add_argument("--config",default="config.yml")
     p.add_argument("--dry-run",action="store_true")
+    p.add_argument("--json",action="store_true",help="Emit JSON Lines status and segment progress")
     p.add_argument("--delete-track", "--delete", metavar="TRACK_ID", help="Delete one track from HLS and master.mkv")
     p.add_argument("--replace-track", nargs=2, metavar=("TRACK_ID","FILE"), help="Replace exactly one track, preserving its ID and language")
     p.add_argument("--rename",nargs=2,metavar=("TRACK_ID","LANG"),help="Rename an existing track language without re-encoding (requires mkvpropedit)")
@@ -272,7 +272,11 @@ def renditions(t,stage,only_heights=None):
               "-hls_playlist_type","vod","-hls_flags","independent_segments",
               "-hls_segment_type","mpegts","-hls_segment_filename",str(dest/"segment-%05d.ts"),
               str(dest/"playlist.m3u8")]
-        command(cmd)
+        baseline=reference(stage/t["prefix"]/"144p"/"playlist.m3u8") if h!=144 else None
+        if baseline is None and h!=144:
+            baseline=reference(stage.parent/"hls"/t["prefix"]/"144p"/"playlist.m3u8")
+        with encoding(dest,t["id"]+" "+str(h)+"p",t.get("duration"),baseline):
+            command(cmd)
         result.append(dict(height=h,width=w,encoded_height=out_h,
                            playlist=(dest/"playlist.m3u8").relative_to(stage).as_posix()))
     if not result:raise ValueError("Input video is smaller than 144p")
@@ -291,7 +295,15 @@ def audio(t,stage):
        "-hls_segment_type","fmp4","-hls_fmp4_init_filename","init.mp4",
        "-hls_segment_filename",str(dest/"segment-%05d.m4s"),
        str(dest/"playlist.m3u8")]
-    command(c)
+    baseline=None
+    for root in (stage,stage.parent/"hls"):
+        for playlist in sorted(root.glob("*/audio/*/playlist.m3u8")):
+            if playlist!=dest/"playlist.m3u8":
+                baseline=reference(playlist)
+                if baseline:break
+        if baseline:break
+    with encoding(dest,t["id"]+" audio",t.get("duration"),baseline):
+        command(c)
     relative=(dest/"playlist.m3u8").relative_to(stage).as_posix()
     info=playback_audio_info(stage,relative)
     if not compatible_audio(info):
@@ -1095,6 +1107,13 @@ def publish(a):
             catalogs(root,a,series)
         finally:shutil.rmtree(stage,ignore_errors=True)
 def cli(argv=None):
+    args=sys.argv[1:] if argv is None else argv
+    with json_output("--json" in args):
+        code=_cli(args)
+        event("result",returncode=code)
+        return code
+
+def _cli(argv=None):
     try:
         a=get_parser().parse_args(argv)
         if a.delete_track or a.replace_track:edit_track(a)
@@ -1106,4 +1125,5 @@ def cli(argv=None):
             publish(a)
         return 0
     except (ValueError,KeyError,OSError,UnidentifiedImageError,subprocess.CalledProcessError) as e:
+        event("error",message=str(e))
         print("Lapis error:",e,file=sys.stderr);return 1
